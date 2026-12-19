@@ -1,182 +1,159 @@
+"""
+Text plagiarism detection REST API.
+
+- A user registers with a username and password and starts with 6 tokens.
+- Each plagiarism check compares two texts with spaCy and costs 1 token.
+- An admin can refill a user's tokens with the admin password.
+"""
+import hmac
+import os
+
+import bcrypt
+import spacy
 from flask import Flask, jsonify, request
 from flask_restful import Api, Resource
 from pymongo import MongoClient
-import bcrypt
-import spacy
 
 app = Flask(__name__)
-api=Api(app)
+api = Api(app)
 
-client = MongoClient("mongodb://db:27017")
+client = MongoClient(os.environ.get("MONGO_URI", "mongodb://db:27017"))
 db = client.SimilarityDB
 users = db["Users"]
 
+STARTING_TOKENS = 6  # a user can call /detect 6 times before a refill
 
-def UserExist(username):
-    if users.find({"Username":username}).count() == 0:
+# The admin password comes from the environment, never from the code.
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+
+# Load the language model once at startup, not on every request.
+# en_core_web_md includes word vectors, which spaCy needs for meaningful similarity scores.
+nlp = spacy.load(os.environ.get("SPACY_MODEL", "en_core_web_md"))
+
+
+def missing_fields(posted_data, fields):
+    """Return the required fields that are missing or empty in the request body."""
+    return [field for field in fields if posted_data.get(field) in (None, "")]
+
+
+def missing_response(fields):
+    return jsonify({
+        "status": 305,
+        "msg": "Missing required fields: " + ", ".join(fields),
+    })
+
+
+def user_exists(username):
+    return users.count_documents({"Username": username}, limit=1) > 0
+
+
+def verify_pw(username, password):
+    """Check the password against the stored Bcrypt hash. Unknown users fail the check."""
+    user = users.find_one({"Username": username})
+    if user is None:
         return False
-    else:
-        return True
+    return bcrypt.checkpw(password.encode("utf8"), user["Password"])
+
+
+def count_tokens(username):
+    return users.find_one({"Username": username})["Tokens"]
 
 
 class Register(Resource):
     def post(self):
-        postedData = request.get_json()
+        posted_data = request.get_json(silent=True) or {}
 
-        username = postedData["username"]
-        password = postedData["password"]
+        missing = missing_fields(posted_data, ["username", "password"])
+        if missing:
+            return missing_response(missing)
 
-        if UserExist(username) :
-            retJson = {
-                "status": 301,
-                "msg": "Invalid user name"
-            }
-            return jsonify(retJson)
+        username = posted_data["username"]
+        password = posted_data["password"]
 
-        hashed_pw = bcrypt.hashpw(password.encode('utf8'), bcrypt.gensalt())
+        if user_exists(username):
+            return jsonify({"status": 301, "msg": "Invalid username: it already exists"})
 
-        users.insert({
+        hashed_pw = bcrypt.hashpw(password.encode("utf8"), bcrypt.gensalt())
+
+        users.insert_one({
             "Username": username,
             "Password": hashed_pw,
-            "Tokens": 6 #User can use api 6 times in total
+            "Tokens": STARTING_TOKENS,
         })
 
-        retJson = {
-            "status":200,
-            "msg": "You successfully signed up for the API"
-        }
-        return jsonify(retJson)
-
-
-def verifyPW(username, password):
-    if not UserExist(username):
-        return False
-
-    hashed_pw = users.find({
-        "Username":username
-    })[0]["Password"]
-
-    if bcrypt.hashpw(password.encode('utf8'), hashed_pw) == hashed_pw:
-        return True
-    else:
-        return False
-
-
-def countTokens(username):
-    tokens = users.find({
-        "Username": username
-    })[0]["Tokens"]
-    return tokens
+        return jsonify({"status": 200, "msg": "You successfully signed up for the API"})
 
 
 class Detect(Resource):
     def post(self):
-        postedData = request.get_json()
+        posted_data = request.get_json(silent=True) or {}
 
-        username = postedData["username"]
-        password = postedData["password"]
-        text1 = postedData["text1"]
-        text2 = postedData["text2"]
+        missing = missing_fields(posted_data, ["username", "password", "text1", "text2"])
+        if missing:
+            return missing_response(missing)
 
-        #Verifies username
-        if not UserExist(username) :
-            retJson = {
-                "status": 301,
-                "msg": "Invalid user name"
-            }
-            return jsonify(retJson)
+        username = posted_data["username"]
+        password = posted_data["password"]
 
-        #Verifies password
-        correct_pw = verifyPW(username, password)
+        # Verify the username
+        if not user_exists(username):
+            return jsonify({"status": 301, "msg": "Invalid username"})
 
-        if not correct_pw:
-            retJson = {
-                "status": 302,
-                "msg": "Invalid password"
-            }
-            #return jsonify(retJson)
+        # Verify the password, and stop here if it's wrong
+        if not verify_pw(username, password):
+            return jsonify({"status": 302, "msg": "Invalid password"})
 
-        num_tokens = countTokens(username)
+        if count_tokens(username) <= 0:
+            return jsonify({"status": 303, "msg": "You're out of tokens, please refill"})
 
-        if num_tokens <=0 :
-            retJson = {
-                "status": 303,
-                "msg": "You're out of tokens, please refill"
-            }
-            return jsonify(retJson)
+        # Compare the two texts. The score runs from 0 to 1; closer to 1 means more similar.
+        text1 = nlp(posted_data["text1"])
+        text2 = nlp(posted_data["text2"])
+        ratio = float(text1.similarity(text2))
 
-        #Calculate the edit distance
-        nlp = spacy.load('en_core_web_sm')
+        users.update_one({"Username": username}, {"$inc": {"Tokens": -1}})
 
-        text1 = nlp(text1)
-        text2 = nlp(text2)
-
-        ratio = text1.similarity(text2)
-
-        retJson = {
+        return jsonify({
             "status": 200,
             "similarity": ratio,
-            "msg": "Similarity score calculated successfully"
-        }
-        #return jsonify(retJson)
-
-        current_tokens = countTokens(username)
-
-        users.update({
-            "Username": username,
-        },{
-            "$set": {
-                "Tokens":current_tokens-1
-            }
+            "msg": "Similarity score calculated successfully",
         })
-
-        return jsonify(retJson)
 
 
 class Refill(Resource):
     def post(self):
-        postedData = request.get_json()
+        posted_data = request.get_json(silent=True) or {}
 
-        username = postedData["username"]
-        password = postedData["admin_pw"]
-        refill_amount = postedData["refill"]
+        missing = missing_fields(posted_data, ["username", "admin_pw", "refill"])
+        if missing:
+            return missing_response(missing)
 
-        if not UserExist(username) :
-            retJson = {
-                "status": 301,
-                "msg": "Invalid username"
-            }
-            return jsonify(retJson)
+        username = posted_data["username"]
+        admin_pw = str(posted_data["admin_pw"])
+        refill_amount = posted_data["refill"]
 
+        if not ADMIN_PASSWORD:
+            return jsonify({"status": 306, "msg": "Refills are disabled: no admin password is configured"})
 
-        correct_pw = "abc123" #this should be always hashed first
-        if not password == correct_pw:
-            retJson = {
-                "status": 304,
-                "msg": "Invalid Admin password"
-            }
-            return jsonify(retJson)
+        if not user_exists(username):
+            return jsonify({"status": 301, "msg": "Invalid username"})
 
-        correct_tokens = countTokens(username)
-        users.update({
-            "Username": username,
-        },{
-            "$set": {
-                "Tokens":refill_amount
-            }
-        })
+        # Constant-time comparison, so response timing doesn't leak the password
+        if not hmac.compare_digest(admin_pw.encode("utf8"), ADMIN_PASSWORD.encode("utf8")):
+            return jsonify({"status": 304, "msg": "Invalid admin password"})
 
-        retJson = {
-            "status": 200,
-            "msg": "Refilled successfully"
-        }
-        return jsonify(retJson)
+        if isinstance(refill_amount, bool) or not isinstance(refill_amount, int) or refill_amount < 0:
+            return jsonify({"status": 307, "msg": "Refill must be a whole number of 0 or more"})
+
+        users.update_one({"Username": username}, {"$set": {"Tokens": refill_amount}})
+
+        return jsonify({"status": 200, "msg": "Refilled successfully"})
 
 
-api.add_resource(Register, '/register')
-api.add_resource(Detect, '/detect')
-api.add_resource(Refill, '/refill')
+api.add_resource(Register, "/register")
+api.add_resource(Detect, "/detect")
+api.add_resource(Refill, "/refill")
 
 
 if __name__ == "__main__":
-    app.run(host='0.0.0.0', debug=True, use_reloader=False)
+    app.run(host="0.0.0.0", debug=os.environ.get("FLASK_DEBUG") == "1", use_reloader=False)
